@@ -222,6 +222,28 @@ class PaymentManager extends Manager
     }
 
     /**
+     * Normalize gateway driver aliases (e.g. 'binancepay', 'ssl-commerz', 'aamar_pay') to canonical keys.
+     */
+    protected function normalizeDriverName(string $driver): string
+    {
+        $canonicalMap = [
+            'binancepay'    => 'binance_pay',
+            'banglaqr'      => 'bangla_qr',
+            'bkashpwg'      => 'bkash_pwg',
+            'bkashtokenize' => 'bkash_tokenize',
+            'surjo_pay'     => 'surjopay',
+            'aamar_pay'     => 'aamarpay',
+            'sonali_pay'    => 'sonalipay',
+            'port_pay'      => 'portpay',
+            'now_payments'  => 'nowpayments',
+            'ssl_commerz'   => 'sslcommerz',
+        ];
+
+        $normalized = strtolower(str_replace('-', '_', trim($driver)));
+        return $canonicalMap[$normalized] ?? $normalized;
+    }
+
+    /**
      * Build a driver instance with dynamic runtime configuration.
      * Useful for multi-merchant / SaaS / dynamic database credentials.
      *
@@ -233,53 +255,29 @@ class PaymentManager extends Manager
     {
         $driverClassMap = [
             'sslcommerz'     => SSLCommerzDriver::class,
-            'ssl_commerz'    => SSLCommerzDriver::class,
             'stripe'         => StripeDriver::class,
             'paypal'         => PayPalDriver::class,
             'bkash_tokenize' => BkashTokenizeDriver::class,
-            'bkashtokenize'  => BkashTokenizeDriver::class,
             'bkash_pwg'      => BkashPwgDriver::class,
-            'bkashpwg'       => BkashPwgDriver::class,
             'surjopay'       => SurjoPayDriver::class,
-            'surjo_pay'      => SurjoPayDriver::class,
             'aamarpay'       => AamarpayDriver::class,
-            'aamar_pay'      => AamarpayDriver::class,
             'nagad'          => NagadDriver::class,
             'sonalipay'      => SonaliPayDriver::class,
-            'sonali_pay'     => SonaliPayDriver::class,
             'rocket'         => RocketDriver::class,
             'upay'           => UpayDriver::class,
             'portpay'        => PortPayDriver::class,
-            'port_pay'       => PortPayDriver::class,
             'eps'            => EpsDriver::class,
             'binance_pay'    => BinancePayDriver::class,
-            'binancepay'     => BinancePayDriver::class,
             'nowpayments'    => NowPaymentsDriver::class,
-            'now_payments'   => NowPaymentsDriver::class,
             'bangla_qr'      => BanglaQrDriver::class,
-            'banglaqr'       => BanglaQrDriver::class,
         ];
 
-        $canonicalMap = [
-            'binancepay'   => 'binance_pay',
-            'banglaqr'     => 'bangla_qr',
-            'bkashpwg'     => 'bkash_pwg',
-            'bkashtokenize'=> 'bkash_tokenize',
-            'surjo_pay'    => 'surjopay',
-            'aamar_pay'    => 'aamarpay',
-            'sonali_pay'   => 'sonalipay',
-            'port_pay'     => 'portpay',
-            'now_payments' => 'nowpayments',
-            'ssl_commerz'  => 'sslcommerz',
-        ];
-
-        $normalized = strtolower(str_replace('-', '_', $driver));
-        $canonical = $canonicalMap[$normalized] ?? $normalized;
-        $class = $driverClassMap[$normalized] ?? $this->config->get("payment.drivers.{$canonical}.class");
+        $canonical = $this->normalizeDriverName($driver);
+        $class = $driverClassMap[$canonical] ?? $this->config->get("payment.drivers.{$canonical}.class");
 
         if ($class && class_exists($class)) {
-            $baseConfig = $this->config->get("payment.drivers.{$canonical}", []);
-            $mergedConfig = array_merge(is_array($baseConfig) ? $baseConfig : [], $config);
+            $baseConfig = $this->resolveConfig($canonical);
+            $mergedConfig = array_merge($baseConfig, $config);
             return new $class($mergedConfig);
         }
 
@@ -325,20 +323,22 @@ class PaymentManager extends Manager
     }
 
     /**
-     * Dynamically resolve custom driver.
+     * Dynamically resolve driver aliases and custom drivers.
      *
      * @param string $driver
      * @return mixed
      */
     protected function createDriver($driver)
     {
+        $canonical = $this->normalizeDriverName((string) $driver);
+
         // Intercept for dynamically registered or non-standard drivers
         try {
-            return parent::createDriver($driver);
+            return parent::createDriver($canonical);
         } catch (InvalidArgumentException $e) {
-            $customDriverClass = $this->config->get("payment.drivers.{$driver}.class");
+            $customDriverClass = $this->config->get("payment.drivers.{$canonical}.class");
             if ($customDriverClass && class_exists($customDriverClass)) {
-                return new $customDriverClass($this->config->get("payment.drivers.{$driver}"));
+                return new $customDriverClass($this->resolveConfig($canonical));
             }
             throw $e;
         }

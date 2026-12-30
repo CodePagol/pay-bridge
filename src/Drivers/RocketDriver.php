@@ -16,6 +16,9 @@ class RocketDriver extends AbstractGatewayDriver
         try {
             $orderId = $data['transaction_id'] ?? uniqid('rkt_');
 
+            $returnBase = $this->resolveUrl($this->config['callback_url'] ?? '/payment/rocket/callback');
+            $returnSep  = str_contains($returnBase, '?') ? '&' : '?';
+
             // DBBL nexus gateway usually expects a SOAP or specific REST POST format. 
             // This is a modernized REST representation of the DBBL initiation process.
             $payload = [
@@ -24,7 +27,7 @@ class RocketDriver extends AbstractGatewayDriver
                 'currency' => $data['currency'] ?? 'BDT',
                 'description' => $data['product_name'] ?? 'Order ' . $orderId,
                 'clientIp' => $this->getClientIp(),
-                'returnUrl' => $this->resolveUrl($this->config['callback_url'] ?? '/payment/rocket/callback') . '?order_id=' . $orderId,
+                'returnUrl' => $returnBase . $returnSep . 'order_id=' . urlencode((string) $orderId),
             ];
 
             // Some DBBL APIs require form URL encoded
@@ -41,14 +44,13 @@ class RocketDriver extends AbstractGatewayDriver
             $checkoutUrl = null;
             $dbblTranId = null;
 
-            if (is_array($responseData) && isset($responseData['transactionId'])) {
-                $dbblTranId = $responseData['transactionId'];
-                $checkoutUrl = $this->getBaseUrl() . '/paymentpage?trans_id=' . $dbblTranId;
-            } elseif (strpos($responseStr, 'TRANSACTION_ID:') !== false) {
-                // Handle older plain text response format
-                $parts = explode(':', $responseStr);
-                $dbblTranId = trim($parts[1] ?? '');
-                if ($dbblTranId) {
+            if (is_array($responseData) && !empty($responseData['transactionId'])) {
+                $dbblTranId = (string) $responseData['transactionId'];
+                $checkoutUrl = $this->getBaseUrl() . '/paymentpage?trans_id=' . urlencode($dbblTranId);
+            } elseif (preg_match('/TRANSACTION_ID\s*:\s*([^\r\n]+)/i', $responseStr, $matches)) {
+                // Handle older plain text response format (safe for multiline responses)
+                $dbblTranId = trim($matches[1]);
+                if ($dbblTranId !== '') {
                     $checkoutUrl = str_replace('ecomws', 'ecomm2', $this->getBaseUrl()) . '/ClientHandler?trans_id=' . urlencode($dbblTranId);
                 }
             }
@@ -68,9 +70,9 @@ class RocketDriver extends AbstractGatewayDriver
     public function verify(array $data): array
     {
         try {
-            $orderId = $data['order_id'] ?? null;
+            $orderId = $data['order_id'] ?? ($data['transaction_id'] ?? null);
             // The DBBL gateway redirects back with trans_id
-            $dbblTranId = $data['trans_id'] ?? null;
+            $dbblTranId = $data['trans_id'] ?? ($data['transactionId'] ?? null);
 
             if (!$dbblTranId) {
                 return $this->formatResponse(false, 'Missing DBBL transaction ID for verification');
@@ -89,21 +91,36 @@ class RocketDriver extends AbstractGatewayDriver
 
             // Sometimes DBBL returns string result like "RESULT: OK"
             $statusOk = false;
-            
+
             if (is_array($responseData) && isset($responseData['status']) && $responseData['status'] === 'ACCEPTED') {
                 $statusOk = true;
             } elseif (strpos($responseStr, 'RESULT: OK') !== false) {
                 $statusOk = true;
             }
 
+            $resolvedOrderId = $orderId ?? (is_array($responseData) ? ($responseData['order_id'] ?? null) : null) ?? $dbblTranId;
+
             if ($statusOk) {
-                return $this->formatResponse(true, 'Payment verified successfully', $orderId, null, ['raw' => $responseStr]);
+                $amount = 0.0;
+                if (is_array($responseData) && isset($responseData['amount'])) {
+                    $amount = (float) $responseData['amount'];
+                } elseif (preg_match('/\bAMOUNT\s*:\s*([0-9,]+(?:\.[0-9]+)?)/i', $responseStr, $matches)) {
+                    $amount = (float) str_replace(',', '', $matches[1]);
+                }
+
+                $currency = (is_array($responseData) && !empty($responseData['currency'])) ? (string) $responseData['currency'] : 'BDT';
+                $rawPayload = is_array($responseData) ? $responseData : ['raw' => $responseStr];
+
+                $this->fireSuccessEvent($resolvedOrderId, $rawPayload);
+                return $this->formatResponse(true, 'Payment verified successfully', $resolvedOrderId, null, $rawPayload, $amount, $currency);
             }
 
-            return $this->formatResponse(false, 'Payment verification failed', $orderId, null, ['raw' => $responseStr]);
+            $this->fireFailedEvent($resolvedOrderId, ['raw' => $responseStr], 'Payment verification failed');
+            return $this->formatResponse(false, 'Payment verification failed', $resolvedOrderId, null, ['raw' => $responseStr]);
 
         } catch (\Throwable $e) {
             $this->logError('Rocket Verify Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['order_id'] ?? ($data['trans_id'] ?? null), [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }
@@ -115,14 +132,7 @@ class RocketDriver extends AbstractGatewayDriver
 
     public function webhook(array $payload): array
     {
-        // DBBL generally does not use async webhooks in the modern sense, they rely on the verify step
-        // after user redirection. 
-        $orderId = $payload['order_id'] ?? null;
-        
-        if (isset($payload['RESULT']) && $payload['RESULT'] === 'OK') {
-            return $this->formatResponse(true, 'Webhook processed successfully', $orderId, null, $payload);
-        }
-
-        return $this->formatResponse(false, 'Webhook ignored or failed', $orderId, null, $payload);
+        // Verify server-to-server via DBBL/Rocket API instead of trusting raw webhook payload
+        return $this->verify($payload);
     }
 }

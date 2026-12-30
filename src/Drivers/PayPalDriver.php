@@ -23,7 +23,7 @@ class PayPalDriver extends AbstractGatewayDriver
             ]
         ]);
 
-        $data = json_decode($response->getBody()->getContents(), true);
+        $data = $this->decodeJson($response->getBody()->getContents());
 
         if (isset($data['access_token'])) {
             return $data['access_token'];
@@ -67,7 +67,7 @@ class PayPalDriver extends AbstractGatewayDriver
                 'json' => $payload
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
             // Find the approval URL
             $checkoutUrl = null;
@@ -104,31 +104,33 @@ class PayPalDriver extends AbstractGatewayDriver
 
             $token = $this->getAccessToken();
 
-            // Capture the payment
-            $response = $this->client->post($this->getBaseUrl() . "/v2/checkout/orders/{$paypalOrderId}/capture", [
+            // Capture the payment (PayPal Orders v2 expects an empty JSON object body with application/json)
+            $response = $this->client->post($this->getBaseUrl() . '/v2/checkout/orders/' . rawurlencode((string) $paypalOrderId) . '/capture', [
                 'headers' => [
                     'Authorization' => "Bearer {$token}",
-                    'Content-Type' => 'application/json'
-                ]
+                    'Content-Type' => 'application/json',
+                    'Prefer' => 'return=representation',
+                ],
+                'body' => '{}',
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
             if (isset($responseData['status']) && $responseData['status'] === 'COMPLETED') {
                 $customTransactionId = $responseData['purchase_units'][0]['reference_id'] ?? $paypalOrderId;
-                $amount = null;
-                $currency = null;
-                if (isset($responseData['purchase_units'][0]['payments']['captures'][0]['amount'])) {
-                    $amount = (float)$responseData['purchase_units'][0]['payments']['captures'][0]['amount']['value'];
-                    $currency = $responseData['purchase_units'][0]['payments']['captures'][0]['amount']['currency_code'];
-                }
+                $captureAmount = $responseData['purchase_units'][0]['payments']['captures'][0]['amount'] ?? [];
+                $amount = (float) ($captureAmount['value'] ?? 0);
+                $currency = $captureAmount['currency_code'] ?? 'USD';
+                $this->fireSuccessEvent($customTransactionId, $responseData);
                 return $this->formatResponse(true, 'Payment verified successfully', $customTransactionId, null, $responseData, $amount, $currency);
             }
 
+            $this->fireFailedEvent($paypalOrderId, $responseData, 'Payment verification failed');
             return $this->formatResponse(false, 'Payment verification failed', $paypalOrderId, null, $responseData);
 
         } catch (\Throwable $e) {
             $this->logError('PayPal Verify Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['token'] ?? null, [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }
@@ -140,14 +142,15 @@ class PayPalDriver extends AbstractGatewayDriver
             
             // To refund, PayPal needs the Capture ID, not exactly the Order ID.
             // Ensure $transactionId passed here is the capture ID.
-            $response = $this->client->post($this->getBaseUrl() . "/v2/payments/captures/{$transactionId}/refund", [
+            $response = $this->client->post($this->getBaseUrl() . '/v2/payments/captures/' . rawurlencode($transactionId) . '/refund', [
                 'headers' => [
                     'Authorization' => "Bearer {$token}",
                     'Content-Type' => 'application/json'
-                ]
+                ],
+                'body' => '{}',
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
             if (isset($responseData['status']) && $responseData['status'] === 'COMPLETED') {
                 return $this->formatResponse(true, 'Refund successful', $transactionId, null, $responseData);
@@ -163,14 +166,77 @@ class PayPalDriver extends AbstractGatewayDriver
 
     public function webhook(array $payload): array
     {
-        // Simple Webhook handling. In production, verify the signature using PayPal's webhook verification API
-        if (isset($payload['event_type']) && $payload['event_type'] === 'PAYMENT.CAPTURE.COMPLETED') {
-            $resource = $payload['resource'] ?? [];
-            $orderId = $resource['id'] ?? 'unknown';
-            
-            return $this->formatResponse(true, 'Webhook processed successfully', $orderId, null, $payload);
-        }
+        try {
+            // Fail-closed: PayPal webhook_id is required for server-side signature verification
+            $webhookId = $this->config['webhook_id'] ?? null;
+            if (empty($webhookId)) {
+                $this->logCritical('PayPal Webhook Error: webhook_id is not configured. Webhook rejected for security.');
+                return $this->formatResponse(false, 'PayPal webhook_id is not configured.', null, null, $payload);
+            }
 
-        return $this->formatResponse(false, 'Unhandled or non-success webhook event type', null, null, $payload);
+            $transmissionId   = $this->getHeader('PAYPAL-TRANSMISSION-ID') ?? $this->getHeader('paypal-transmission-id');
+            $transmissionTime = $this->getHeader('PAYPAL-TRANSMISSION-TIME') ?? $this->getHeader('paypal-transmission-time');
+            $certUrl          = $this->getHeader('PAYPAL-CERT-URL') ?? $this->getHeader('paypal-cert-url');
+            $authAlgo         = $this->getHeader('PAYPAL-AUTH-ALGO') ?? $this->getHeader('paypal-auth-algo');
+            $transmissionSig  = $this->getHeader('PAYPAL-TRANSMISSION-SIG') ?? $this->getHeader('paypal-transmission-sig');
+
+            if (
+                empty($transmissionId)
+                || empty($transmissionTime)
+                || empty($certUrl)
+                || empty($authAlgo)
+                || empty($transmissionSig)
+            ) {
+                $this->logWarning('PayPal Webhook Error: Missing required PayPal signature headers.');
+                return $this->formatResponse(false, 'Missing PayPal webhook signature headers', null, null, $payload);
+            }
+
+            $rawBody = $this->getRawBody();
+            $decodedBody = !empty($rawBody) ? json_decode($rawBody, true) : null;
+            $webhookEvent = is_array($decodedBody) ? $decodedBody : $payload;
+
+            $token = $this->getAccessToken();
+
+            $verifyResponse = $this->client->post($this->getBaseUrl() . '/v1/notifications/verify-webhook-signature', [
+                'headers' => [
+                    'Authorization' => "Bearer {$token}",
+                    'Content-Type'  => 'application/json',
+                ],
+                'json' => [
+                    'auth_algo'         => $authAlgo,
+                    'cert_url'          => $certUrl,
+                    'transmission_id'   => $transmissionId,
+                    'transmission_sig'  => $transmissionSig,
+                    'transmission_time' => $transmissionTime,
+                    'webhook_id'        => $webhookId,
+                    'webhook_event'     => $webhookEvent,
+                ],
+            ]);
+
+            $verifyData = json_decode($verifyResponse->getBody()->getContents(), true) ?? [];
+
+            if (($verifyData['verification_status'] ?? '') !== 'SUCCESS') {
+                $this->logWarning('PayPal Webhook Error: Signature verification failed.');
+                return $this->formatResponse(false, 'Invalid PayPal webhook signature', null, null, $payload);
+            }
+
+            $resource = $webhookEvent['resource'] ?? [];
+            $orderId = $resource['supplementary_data']['related_ids']['order_id'] ?? ($resource['id'] ?? null);
+
+            if (($webhookEvent['event_type'] ?? null) === 'PAYMENT.CAPTURE.COMPLETED') {
+                $amount = isset($resource['amount']['value']) ? (float) $resource['amount']['value'] : 0.0;
+                $currency = $resource['amount']['currency_code'] ?? 'USD';
+
+                $this->fireSuccessEvent($orderId, $webhookEvent);
+                return $this->formatResponse(true, 'Webhook processed successfully', $orderId, null, $webhookEvent, $amount, $currency);
+            }
+
+            $this->fireFailedEvent($orderId, $webhookEvent, 'Unhandled or non-success webhook event type');
+            return $this->formatResponse(false, 'Unhandled or non-success webhook event type', $orderId, null, $webhookEvent);
+
+        } catch (\Throwable $e) {
+            $this->logError('PayPal Webhook Error: ' . $e->getMessage());
+            return $this->formatResponse(false, $e->getMessage());
+        }
     }
 }

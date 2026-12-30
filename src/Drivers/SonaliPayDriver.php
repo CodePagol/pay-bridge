@@ -33,7 +33,7 @@ class SonaliPayDriver extends AbstractGatewayDriver
                 'form_params' => $payload
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
             // Assuming a standard format return for SDKs
             if (isset($responseData['checkout_url'])) {
@@ -66,8 +66,8 @@ class SonaliPayDriver extends AbstractGatewayDriver
             // SPG often requires an XML payload for verification
             $xml = '<?xml version="1.0" encoding="utf-8"?>';
             $xml .= '<PaymentVerificationReq>';
-            $xml .= '<MerchantId>' . htmlspecialchars($this->config['merchant_id'] ?? '') . '</MerchantId>';
-            $xml .= '<TransactionId>' . htmlspecialchars($orderId) . '</TransactionId>';
+            $xml .= '<MerchantId>' . htmlspecialchars((string) ($this->config['merchant_id'] ?? ''), ENT_XML1 | ENT_QUOTES, 'UTF-8') . '</MerchantId>';
+            $xml .= '<TransactionId>' . htmlspecialchars((string) $orderId, ENT_XML1 | ENT_QUOTES, 'UTF-8') . '</TransactionId>';
             $xml .= '</PaymentVerificationReq>';
 
             $response = $this->client->post($this->getBaseUrl() . '/api/verify', [
@@ -78,20 +78,58 @@ class SonaliPayDriver extends AbstractGatewayDriver
             ]);
 
             $responseStr = $response->getBody()->getContents();
-            
-            // Basic XML parsing
-            $responseData = [];
-            if (strpos($responseStr, '<Status>SUCCESS</Status>') !== false) {
-                $responseData['status'] = 'SUCCESS';
-                $amount = isset($data['amount']) ? (float)$data['amount'] : null;
+            $responseData = ['raw' => $responseStr];
+
+            // Parse XML response safely using SimpleXMLElement (disable network access to prevent XXE)
+            $prevUseErrors = libxml_use_internal_errors(true);
+            $xmlObj = simplexml_load_string($responseStr, \SimpleXMLElement::class, LIBXML_NONET | LIBXML_NOCDATA);
+            libxml_clear_errors();
+            libxml_use_internal_errors($prevUseErrors);
+
+            $status = '';
+            $amount = 0.0;
+
+            if ($xmlObj instanceof \SimpleXMLElement) {
+                $statusNode = $xmlObj->Status ?? $xmlObj->status ?? null;
+                if ($statusNode === null) {
+                    $foundStatus = $xmlObj->xpath('//*[local-name()="Status" or local-name()="status"]');
+                    $statusNode = (!empty($foundStatus)) ? $foundStatus[0] : null;
+                }
+                $status = strtoupper(trim((string) ($statusNode ?? '')));
+
+                $amountNode = null;
+                foreach (['Amount', 'TotalAmount', 'amount', 'total_amount'] as $tag) {
+                    if (isset($xmlObj->{$tag}) && trim((string) $xmlObj->{$tag}) !== '') {
+                        $amountNode = $xmlObj->{$tag};
+                        break;
+                    }
+                }
+                if ($amountNode === null) {
+                    $foundAmount = $xmlObj->xpath('//*[local-name()="Amount" or local-name()="TotalAmount" or local-name()="amount" or local-name()="total_amount"]');
+                    if (!empty($foundAmount) && trim((string) $foundAmount[0]) !== '') {
+                        $amountNode = $foundAmount[0];
+                    }
+                }
+                if ($amountNode !== null) {
+                    $amount = (float) str_replace(',', '', trim((string) $amountNode));
+                }
+
+                $responseData['status'] = $status;
+                $responseData['amount'] = $amount;
+            }
+
+            if ($status === 'SUCCESS') {
+                $this->fireSuccessEvent($orderId, $responseData);
                 return $this->formatResponse(true, 'Payment verified successfully', $orderId, null, $responseData, $amount, 'BDT');
             }
 
-            $responseData['status'] = 'FAILED';
+            $responseData['status'] = $status !== '' ? $status : 'FAILED';
+            $this->fireFailedEvent($orderId, $responseData, 'Payment verification failed');
             return $this->formatResponse(false, 'Payment verification failed', $orderId, null, $responseData);
 
         } catch (\Throwable $e) {
             $this->logError('SonaliPay Verify Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['transaction_id'] ?? null, [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }
@@ -103,13 +141,7 @@ class SonaliPayDriver extends AbstractGatewayDriver
 
     public function webhook(array $payload): array
     {
-        // SonaliPay might send XML or POST data
-        $orderId = $payload['transaction_id'] ?? null;
-
-        if (isset($payload['status']) && strtoupper($payload['status']) === 'SUCCESS') {
-            return $this->formatResponse(true, 'Webhook processed successfully', $orderId, null, $payload);
-        }
-
-        return $this->formatResponse(false, 'Webhook ignored or failed', $orderId, null, $payload);
+        // Verify server-to-server via SonaliPay API instead of trusting raw webhook payload
+        return $this->verify($payload);
     }
 }

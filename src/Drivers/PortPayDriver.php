@@ -39,7 +39,7 @@ class PortPayDriver extends AbstractGatewayDriver
                 'json' => $payload
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
             if (isset($responseData['success']) && $responseData['success'] === true && isset($responseData['payment_url'])) {
                 return $this->formatResponse(true, 'Payment initiated', $orderId, $responseData['payment_url'], $responseData);
@@ -74,16 +74,21 @@ class PortPayDriver extends AbstractGatewayDriver
                 ]
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
-            if (isset($responseData['status']) && strtolower($responseData['status']) === 'paid') {
-                return $this->formatResponse(true, 'Payment verified successfully', $orderId, null, $responseData);
+            if (isset($responseData['status']) && strtolower((string) $responseData['status']) === 'paid') {
+                $amount = (float) ($responseData['amount'] ?? $responseData['data']['amount'] ?? 0);
+                $currency = $responseData['currency'] ?? ($responseData['data']['currency'] ?? 'BDT');
+                $this->fireSuccessEvent($orderId, $responseData);
+                return $this->formatResponse(true, 'Payment verified successfully', $orderId, null, $responseData, $amount, $currency);
             }
 
+            $this->fireFailedEvent($orderId, $responseData, 'Payment verification failed');
             return $this->formatResponse(false, 'Payment verification failed', $orderId, null, $responseData);
 
         } catch (\Throwable $e) {
             $this->logError('PortPay Verify Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['order_id'] ?? ($data['transaction_id'] ?? null), [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }
@@ -95,13 +100,7 @@ class PortPayDriver extends AbstractGatewayDriver
 
     public function webhook(array $payload): array
     {
-        $orderId = $payload['order_id'] ?? null;
-
-        // PortPay usually posts JSON webhook
-        if (isset($payload['status']) && strtolower($payload['status']) === 'paid') {
-            return $this->formatResponse(true, 'Webhook processed successfully', $orderId, null, $payload);
-        }
-
-        return $this->formatResponse(false, 'Webhook ignored or failed', $orderId, null, $payload);
+        // Verify server-to-server via PortPay API instead of trusting raw webhook payload
+        return $this->verify($payload);
     }
 }

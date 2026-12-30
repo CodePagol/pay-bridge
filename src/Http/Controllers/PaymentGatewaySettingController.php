@@ -134,6 +134,13 @@ class PaymentGatewaySettingController extends Controller
      */
     public function activeGateways()
     {
+        if (!Schema::hasTable('payment_gateway_settings')) {
+            return response()->json([
+                'success'  => true,
+                'gateways' => []
+            ]);
+        }
+
         $active = PaymentGatewaySetting::active()->get(['code', 'name', 'category', 'is_default', 'is_sandbox']);
 
         return response()->json([

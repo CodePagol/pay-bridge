@@ -23,7 +23,7 @@ class SurjoPayDriver extends AbstractGatewayDriver
             ]
         ]);
 
-        $data = json_decode($response->getBody()->getContents(), true);
+        $data = $this->decodeJson($response->getBody()->getContents());
 
         if (isset($data['token']) && isset($data['store_id'])) {
             return [
@@ -72,7 +72,7 @@ class SurjoPayDriver extends AbstractGatewayDriver
                 'json' => $payload
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
             if (isset($responseData['checkout_url'])) {
                 return $this->formatResponse(true, 'Payment initiated', $payload['order_id'], $responseData['checkout_url'], $responseData, (float)$data['amount'], $data['currency'] ?? 'BDT');
@@ -106,21 +106,24 @@ class SurjoPayDriver extends AbstractGatewayDriver
                 ]
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
             // Typically Surjopay returns an array, the first element represents the transaction
             $transaction = $responseData[0] ?? null;
 
-            if ($transaction && isset($transaction['sp_code']) && $transaction['sp_code'] == '1000') {
-                $amount = isset($transaction['amount']) ? (float)$transaction['amount'] : null;
+            if ($transaction && isset($transaction['sp_code']) && (string) $transaction['sp_code'] === '1000') {
+                $amount = (float) ($transaction['amount'] ?? $transaction['payable_amount'] ?? 0);
                 $currency = $transaction['currency'] ?? 'BDT';
+                $this->fireSuccessEvent($data['order_id'], $responseData);
                 return $this->formatResponse(true, 'Payment verified successfully', $data['order_id'], null, $responseData, $amount, $currency);
             }
 
+            $this->fireFailedEvent($data['order_id'], $responseData, 'Payment verification failed');
             return $this->formatResponse(false, 'Payment verification failed', $data['order_id'], null, $responseData);
 
         } catch (\Throwable $e) {
             $this->logError('SurjoPay Verify Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['order_id'] ?? null, [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }

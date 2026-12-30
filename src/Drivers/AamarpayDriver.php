@@ -43,7 +43,7 @@ class AamarpayDriver extends AbstractGatewayDriver
                 'json' => $payload
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
             if (!empty($responseData['payment_url']) && (!isset($responseData['result']) || $responseData['result'] === 'true' || $responseData['result'] === true)) {
                 return $this->formatResponse(true, 'Payment initiated', $orderId, $responseData['payment_url'], $responseData);
@@ -76,18 +76,21 @@ class AamarpayDriver extends AbstractGatewayDriver
                 ]
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
-            if (isset($responseData['pay_status']) && strtolower($responseData['pay_status']) === 'successful') {
-                $amount = isset($responseData['amount']) ? (float)$responseData['amount'] : null;
+            if (isset($responseData['pay_status']) && strtolower((string) $responseData['pay_status']) === 'successful') {
+                $amount = (float) ($responseData['amount'] ?? $responseData['amount_original'] ?? 0);
                 $currency = $responseData['currency'] ?? 'BDT';
+                $this->fireSuccessEvent($orderId, $responseData);
                 return $this->formatResponse(true, 'Payment verified successfully', $orderId, null, $responseData, $amount, $currency);
             }
 
+            $this->fireFailedEvent($orderId, $responseData, 'Payment verification failed');
             return $this->formatResponse(false, 'Payment verification failed', $orderId, null, $responseData);
 
         } catch (\Throwable $e) {
             $this->logError('AamarPay Verify Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['mer_txnid'] ?? ($data['tran_id'] ?? null), [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }
@@ -100,12 +103,7 @@ class AamarpayDriver extends AbstractGatewayDriver
 
     public function webhook(array $payload): array
     {
-        // Aamarpay IPN sends POST data similar to success URL
-        if (isset($payload['pay_status']) && $payload['pay_status'] === 'Successful') {
-            $orderId = $payload['mer_txnid'] ?? ($payload['tran_id'] ?? null);
-            return $this->formatResponse(true, 'Webhook processed', $orderId, null, $payload);
-        }
-
-        return $this->formatResponse(false, 'Webhook ignored or failed', null, null, $payload);
+        // Verify server-to-server via AamarPay API instead of trusting raw webhook payload
+        return $this->verify($payload);
     }
 }

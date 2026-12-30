@@ -636,15 +636,24 @@
                                             placeholder="{{ $fieldMeta['placeholder'] ?? ('Paste ' . $fieldMeta['label'] . ' here...') }}"
                                         >{{ $savedCredentials[$fieldName] ?? '' }}</textarea>
                                     @else
+                                        @php
+                                            $isPassword = ($fieldMeta['type'] ?? 'text') === 'password';
+                                            $hasSavedSecret = $isPassword && !empty($savedCredentials[$fieldName]);
+                                            $inputValue = $isPassword ? '' : ($savedCredentials[$fieldName] ?? ($fieldMeta['default'] ?? ''));
+                                            $inputPlaceholder = $hasSavedSecret
+                                                ? '•••••••• (saved — leave blank to keep)'
+                                                : ($fieldMeta['placeholder'] ?? ('Enter ' . $fieldMeta['label']));
+                                        @endphp
                                         <input 
                                             type="{{ $fieldMeta['type'] ?? 'text' }}" 
                                             id="input-{{ $gateway->code }}-{{ $fieldName }}"
                                             name="credentials[{{ $fieldName }}]" 
-                                            value="{{ $savedCredentials[$fieldName] ?? ($fieldMeta['default'] ?? '') }}" 
+                                            value="{{ $inputValue }}" 
+                                            autocomplete="{{ $isPassword ? 'new-password' : 'off' }}"
                                             class="form-control" 
-                                            placeholder="{{ $fieldMeta['placeholder'] ?? ('Enter ' . $fieldMeta['label']) }}"
+                                            placeholder="{{ $inputPlaceholder }}"
                                         >
-                                        @if(($fieldMeta['type'] ?? 'text') === 'password')
+                                        @if($isPassword)
                                             <button 
                                                 type="button" 
                                                 class="toggle-password" 

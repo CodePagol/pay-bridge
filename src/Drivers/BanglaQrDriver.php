@@ -177,33 +177,32 @@ class BanglaQrDriver extends AbstractGatewayDriver
                 return $this->formatResponse(false, 'Transaction ID is required for Bangla QR verification.');
             }
 
-            // If an acquirer verification API endpoint is provided
+            // Require a configured acquirer verification API endpoint — never trust client-supplied status/amount
             $verifyUrl = $this->config['verify_url'] ?? null;
-            if (!empty($verifyUrl)) {
-                $response = $this->postJsonRequest($verifyUrl, [
-                    'merchant_id'    => $this->config['merchant_id'] ?? '',
-                    'transaction_id' => $transactionId,
-                ]);
-
-                $status = strtoupper($response['status'] ?? ($response['payment_status'] ?? ''));
-                if (in_array($status, ['SUCCESS', 'PAID', 'COMPLETED'])) {
-                    $amount = isset($response['amount']) ? (float)$response['amount'] : null;
-                    return $this->formatResponse(true, 'Payment verified successfully via Bangla QR', $transactionId, null, $response, $amount, 'BDT');
-                }
-
-                return $this->formatResponse(false, 'Bangla QR payment not completed or pending', $transactionId, null, $response);
+            if (empty($verifyUrl)) {
+                $this->logWarning('Bangla QR verify() Error: verify_url is not configured.');
+                $this->fireFailedEvent($transactionId, $data, 'Bangla QR verify_url is not configured');
+                return $this->formatResponse(false, 'Bangla QR verify_url is not configured', $transactionId, null, $data);
             }
 
-            // If verifying via incoming callback payload (e.g. from bank IPN)
-            if (isset($data['status']) && in_array(strtoupper($data['status']), ['SUCCESS', 'PAID', 'VALID'])) {
-                $amount = isset($data['amount']) ? (float)$data['amount'] : null;
-                return $this->formatResponse(true, 'Payment verified', $transactionId, null, $data, $amount, 'BDT');
+            $response = $this->postJsonRequest($verifyUrl, [
+                'merchant_id'    => $this->config['merchant_id'] ?? '',
+                'transaction_id' => $transactionId,
+            ]);
+
+            $status = strtoupper((string) ($response['status'] ?? ($response['payment_status'] ?? '')));
+            if (in_array($status, ['SUCCESS', 'PAID', 'COMPLETED'], true)) {
+                $amount = isset($response['amount']) ? (float) $response['amount'] : null;
+                $this->fireSuccessEvent($transactionId, $response);
+                return $this->formatResponse(true, 'Payment verified successfully via Bangla QR', $transactionId, null, $response, $amount, 'BDT');
             }
 
-            return $this->formatResponse(false, 'Unable to verify Bangla QR transaction', $transactionId, null, $data);
+            $this->fireFailedEvent($transactionId, $response, 'Bangla QR payment not completed or pending');
+            return $this->formatResponse(false, 'Bangla QR payment not completed or pending', $transactionId, null, $response);
 
         } catch (\Throwable $e) {
             $this->logError('Bangla QR verify() Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['transaction_id'] ?? ($data['tran_id'] ?? null), [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }
@@ -226,28 +225,37 @@ class BanglaQrDriver extends AbstractGatewayDriver
     public function webhook(array $payload): array
     {
         try {
-            // Optional IPN Secret validation if configured
+            // Fail-closed: strictly require both secret_key and X-BanglaQR-Signature header
             $secret = $this->config['secret_key'] ?? null;
-            if (!empty($secret)) {
-                $receivedSig = $this->getHeader('X-BanglaQR-Signature') ?? $this->getHeader('x-banglaqr-signature');
-                if ($receivedSig) {
-                    $sorted = $payload;
-                    ksort($sorted);
-                    $calculatedSig = hash_hmac('sha256', json_encode($sorted, JSON_UNESCAPED_SLASHES), $secret);
-                    if (!hash_equals($calculatedSig, $receivedSig)) {
-                        return $this->formatResponse(false, 'Invalid Bangla QR webhook signature', null, null, $payload);
-                    }
-                }
+            if (empty($secret)) {
+                $this->logCritical('Bangla QR Webhook Error: Secret key is not configured. Webhook rejected for security.');
+                return $this->formatResponse(false, 'Bangla QR webhook secret key is not configured.', null, null, $payload);
+            }
+
+            $receivedSig = $this->getHeader('X-BanglaQR-Signature') ?? $this->getHeader('x-banglaqr-signature');
+            if (empty($receivedSig)) {
+                $this->logWarning('Bangla QR Webhook Error: Missing X-BanglaQR-Signature header.');
+                return $this->formatResponse(false, 'Missing Bangla QR webhook signature header (X-BanglaQR-Signature)', null, null, $payload);
+            }
+
+            $sorted = $payload;
+            ksort($sorted);
+            $calculatedSig = hash_hmac('sha256', json_encode($sorted, JSON_UNESCAPED_SLASHES), $secret);
+            if (!hash_equals($calculatedSig, (string) $receivedSig)) {
+                $this->logWarning('Bangla QR Webhook Error: Signature mismatch.');
+                return $this->formatResponse(false, 'Invalid Bangla QR webhook signature', null, null, $payload);
             }
 
             $transactionId = $payload['transaction_id'] ?? ($payload['tran_id'] ?? ($payload['bill_number'] ?? null));
-            $status = strtoupper($payload['status'] ?? ($payload['payment_status'] ?? ''));
-            $amount = isset($payload['amount']) ? (float)$payload['amount'] : null;
+            $status = strtoupper((string) ($payload['status'] ?? ($payload['payment_status'] ?? '')));
+            $amount = isset($payload['amount']) ? (float) $payload['amount'] : null;
 
-            if (in_array($status, ['SUCCESS', 'PAID', 'COMPLETED', '0000'])) {
+            if (in_array($status, ['SUCCESS', 'PAID', 'COMPLETED', '0000'], true)) {
+                $this->fireSuccessEvent($transactionId, $payload);
                 return $this->formatResponse(true, 'Bangla QR Webhook: Payment confirmed', $transactionId, null, $payload, $amount, 'BDT');
             }
 
+            $this->fireFailedEvent($transactionId, $payload, "Bangla QR Webhook status: {$status}");
             return $this->formatResponse(false, "Bangla QR Webhook status: {$status}", $transactionId, null, $payload);
 
         } catch (\Throwable $e) {

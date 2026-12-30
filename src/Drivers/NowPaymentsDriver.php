@@ -72,6 +72,23 @@ class NowPaymentsDriver extends AbstractGatewayDriver
     }
 
     /**
+     * Recursively sort associative array keys for NOWPayments IPN signature verification.
+     */
+    protected function recursiveKsort(array &$array): void
+    {
+        if (!array_is_list($array)) {
+            ksort($array);
+        }
+
+        foreach ($array as &$value) {
+            if (is_array($value)) {
+                $this->recursiveKsort($value);
+            }
+        }
+        unset($value);
+    }
+
+    /**
      * Verify payment status using payment_id.
      */
     public function verify(array $data): array
@@ -83,7 +100,7 @@ class NowPaymentsDriver extends AbstractGatewayDriver
                 return $this->formatResponse(false, 'Missing payment_id for NOWPayments verification');
             }
 
-            $response = $this->client->get($this->getBaseUrl() . '/payment/' . $paymentId, [
+            $response = $this->client->get($this->getBaseUrl() . '/payment/' . rawurlencode((string) $paymentId), [
                 'headers' => $this->getHeaders(),
             ]);
 
@@ -92,21 +109,25 @@ class NowPaymentsDriver extends AbstractGatewayDriver
             $status = $responseData['payment_status'] ?? null;
             $orderId = $responseData['order_id'] ?? null;
 
-            if (in_array($status, ['finished', 'confirmed'])) {
-                $amount = isset($responseData['price_amount']) ? (float)$responseData['price_amount'] : (isset($responseData['pay_amount']) ? (float)$responseData['pay_amount'] : null);
+            if (in_array($status, ['finished', 'confirmed'], true)) {
+                $amount = isset($responseData['price_amount']) ? (float) $responseData['price_amount'] : (isset($responseData['pay_amount']) ? (float) $responseData['pay_amount'] : null);
                 $currency = $responseData['price_currency'] ?? ($responseData['pay_currency'] ?? 'usd');
 
+                $this->fireSuccessEvent($orderId ?? (string) $paymentId, $responseData);
                 return $this->formatResponse(true, 'Payment verified successfully', $orderId, null, $responseData, $amount, $currency);
             }
 
-            if (in_array($status, ['waiting', 'confirming', 'sending'])) {
+            if (in_array($status, ['waiting', 'confirming', 'sending'], true)) {
                 return $this->formatResponse(false, "Payment is in pending status: {$status}", $orderId, null, $responseData);
             }
 
-            return $this->formatResponse(false, "Payment failed with status: {$status}", $orderId, null, $responseData);
+            $failMsg = "Payment failed with status: {$status}";
+            $this->fireFailedEvent($orderId ?? (string) $paymentId, $responseData, $failMsg);
+            return $this->formatResponse(false, $failMsg, $orderId, null, $responseData);
 
         } catch (\Throwable $e) {
             $this->logError('NOWPayments verify() Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['order_id'] ?? ($data['payment_id'] ?? null), [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }
@@ -145,22 +166,27 @@ class NowPaymentsDriver extends AbstractGatewayDriver
             }
 
             $sortedPayload = $payload;
-            ksort($sortedPayload);
+            $this->recursiveKsort($sortedPayload);
             $sortedJson = json_encode($sortedPayload, JSON_UNESCAPED_SLASHES);
             $calculatedSig = hash_hmac('sha512', $sortedJson, $ipnSecret);
 
-            if (!hash_equals($calculatedSig, $receivedSig)) {
+            if (!hash_equals($calculatedSig, (string) $receivedSig)) {
                 $this->logWarning('NOWPayments Webhook Error: Signature mismatch.');
                 return $this->formatResponse(false, 'Invalid NOWPayments IPN signature', null, null, $payload);
             }
 
             $paymentStatus = $payload['payment_status'] ?? null;
             $orderId = $payload['order_id'] ?? ($payload['payment_id'] ?? null);
-            $amount = isset($payload['price_amount']) ? (float)$payload['price_amount'] : (isset($payload['pay_amount']) ? (float)$payload['pay_amount'] : null);
+            $amount = isset($payload['price_amount']) ? (float) $payload['price_amount'] : (isset($payload['pay_amount']) ? (float) $payload['pay_amount'] : null);
             $currency = $payload['price_currency'] ?? ($payload['pay_currency'] ?? 'usd');
 
-            if (in_array($paymentStatus, ['finished', 'confirmed'])) {
+            if (in_array($paymentStatus, ['finished', 'confirmed'], true)) {
+                $this->fireSuccessEvent($orderId, $payload);
                 return $this->formatResponse(true, 'NOWPayments Webhook: Payment confirmed', $orderId, null, $payload, $amount, $currency);
+            }
+
+            if (!in_array($paymentStatus, ['waiting', 'confirming', 'sending'], true)) {
+                $this->fireFailedEvent($orderId, $payload, "NOWPayments Webhook status: {$paymentStatus}");
             }
 
             return $this->formatResponse(false, "NOWPayments Webhook status: {$paymentStatus}", $orderId, null, $payload);

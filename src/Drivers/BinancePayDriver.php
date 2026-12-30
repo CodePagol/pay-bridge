@@ -18,7 +18,7 @@ class BinancePayDriver extends AbstractGatewayDriver
      */
     protected function generateHeaders(string $jsonBody): array
     {
-        $timestamp = round(microtime(true) * 1000);
+        $timestamp = (int) round(microtime(true) * 1000);
         $nonce = bin2hex(random_bytes(16)); // 32-char hex nonce, no Laravel dependency
         $apiKey = $this->config['api_key'] ?? '';
         $secretKey = $this->config['secret_key'] ?? '';
@@ -127,19 +127,23 @@ class BinancePayDriver extends AbstractGatewayDriver
                 $tradeNo = $orderData['tradeNo'] ?? null;
 
                 if ($orderStatus === 'PAID') {
-                    $amount = isset($orderData['orderAmount']) ? (float)$orderData['orderAmount'] : null;
+                    $amount = isset($orderData['orderAmount']) ? (float) $orderData['orderAmount'] : null;
                     $currency = $orderData['currency'] ?? 'USDT';
+                    $this->fireSuccessEvent($tradeNo ?? $merchantTradeNo, $responseData);
                     return $this->formatResponse(true, 'Payment verified successfully', $tradeNo, null, $responseData, $amount, $currency);
                 }
 
+                $this->fireFailedEvent($tradeNo ?? $merchantTradeNo, $responseData, "Payment status is {$orderStatus}");
                 return $this->formatResponse(false, "Payment status is {$orderStatus}", $tradeNo, null, $responseData);
             }
 
             $errorMsg = $responseData['errorMessage'] ?? 'Failed to verify Binance Pay order';
+            $this->fireFailedEvent($merchantTradeNo, $responseData, $errorMsg);
             return $this->formatResponse(false, $errorMsg, $merchantTradeNo, null, $responseData);
 
         } catch (\Throwable $e) {
             $this->logError('Binance Pay verify() Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['merchantTradeNo'] ?? ($data['transaction_id'] ?? null), [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }
@@ -154,7 +158,7 @@ class BinancePayDriver extends AbstractGatewayDriver
 
             $body = [
                 'refundRequestId' => $refundRequestId,
-                'prepardId'       => $transactionId,
+                'prepayId'        => $transactionId,
                 'refundReason'    => 'Customer refund request',
             ];
 
@@ -198,29 +202,39 @@ class BinancePayDriver extends AbstractGatewayDriver
             $nonce     = $this->getHeader('binancepay-nonce') ?? $this->getHeader('BinancePay-Nonce');
             $signature = $this->getHeader('binancepay-signature') ?? $this->getHeader('BinancePay-Signature');
 
-            if ($timestamp && $nonce && $signature) {
-                $rawBody = $this->getRawBody();
-                $payloadToSign = $timestamp . "\n" . $nonce . "\n" . $rawBody . "\n";
-                $expectedSig = strtoupper(hash_hmac('sha512', $payloadToSign, $secretKey));
-
-                if (!hash_equals($expectedSig, $signature)) {
-                    $this->logWarning('Binance Pay Webhook Error: Webhook signature mismatch.');
-                    return $this->formatResponse(false, 'Binance Pay Webhook: Invalid signature', null, null, $payload);
-                }
+            if (empty($timestamp) || empty($nonce) || empty($signature)) {
+                $this->logWarning('Binance Pay Webhook Error: Missing required signature headers.');
+                return $this->formatResponse(false, 'Missing signature headers', null, null, $payload);
             }
 
+            $rawBody = $this->getRawBody();
+            $payloadToSign = $timestamp . "\n" . $nonce . "\n" . $rawBody . "\n";
+            $expectedSig = strtoupper(hash_hmac('sha512', $payloadToSign, $secretKey));
+
+            if (!hash_equals($expectedSig, (string) $signature)) {
+                $this->logWarning('Binance Pay Webhook Error: Webhook signature mismatch.');
+                return $this->formatResponse(false, 'Binance Pay Webhook: Invalid signature', null, null, $payload);
+            }
+
+            $decodedBody = !empty($rawBody) ? json_decode($rawBody, true) : null;
+            $verifiedPayload = is_array($decodedBody) ? $decodedBody : $payload;
+
             // Check status in Binance webhook notification
-            $bizStatus = $payload['bizStatus'] ?? null;
-            $data = is_string($payload['data'] ?? null) ? (json_decode($payload['data'], true) ?: []) : ($payload['data'] ?? []);
+            $bizStatus = $verifiedPayload['bizStatus'] ?? null;
+            $data = is_string($verifiedPayload['data'] ?? null)
+                ? (json_decode($verifiedPayload['data'], true) ?: [])
+                : ($verifiedPayload['data'] ?? []);
             $merchantTradeNo = $data['merchantTradeNo'] ?? null;
-            $amount = isset($data['orderAmount']) ? (float)$data['orderAmount'] : null;
+            $amount = isset($data['orderAmount']) ? (float) $data['orderAmount'] : null;
             $currency = $data['currency'] ?? 'USDT';
 
             if ($bizStatus === 'PAY_SUCCESS') {
-                return $this->formatResponse(true, 'Binance Pay Webhook: Payment Successful', $merchantTradeNo, null, $payload, $amount, $currency);
+                $this->fireSuccessEvent($merchantTradeNo, $verifiedPayload);
+                return $this->formatResponse(true, 'Binance Pay Webhook: Payment Successful', $merchantTradeNo, null, $verifiedPayload, $amount, $currency);
             }
 
-            return $this->formatResponse(false, 'Binance Pay Webhook: Unhandled or failed status', $merchantTradeNo, null, $payload);
+            $this->fireFailedEvent($merchantTradeNo, $verifiedPayload, 'Binance Pay Webhook: Unhandled or failed status');
+            return $this->formatResponse(false, 'Binance Pay Webhook: Unhandled or failed status', $merchantTradeNo, null, $verifiedPayload);
 
         } catch (\Throwable $e) {
             $this->logError('Binance Pay webhook() Error: ' . $e->getMessage());

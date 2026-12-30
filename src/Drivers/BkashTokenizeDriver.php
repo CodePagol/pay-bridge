@@ -104,7 +104,9 @@ class BkashTokenizeDriver extends AbstractGatewayDriver
             }
 
             if ($status !== 'success') {
-                return $this->formatResponse(false, 'Status returned was not success: ' . ($data['status'] ?? ''), null, null, $data);
+                $failMsg = 'Status returned was not success: ' . ($data['status'] ?? '');
+                $this->fireFailedEvent($paymentId, $data, $failMsg);
+                return $this->formatResponse(false, $failMsg, null, null, $data);
             }
 
             $token = $this->getGrantToken();
@@ -121,15 +123,25 @@ class BkashTokenizeDriver extends AbstractGatewayDriver
 
             $response = $this->postJsonRequest($url, $postData, $headers);
 
-            if (isset($response['statusCode']) && $response['statusCode'] === '0000' && isset($response['trxID'])) {
-                $amount = isset($response['amount']) ? (float)$response['amount'] : null;
+            if (
+                isset($response['statusCode'])
+                && $response['statusCode'] === '0000'
+                && isset($response['trxID'])
+                && (($response['transactionStatus'] ?? '') === 'Completed')
+            ) {
+                $amount = (float) ($response['amount'] ?? 0);
                 $currency = $response['currency'] ?? 'BDT';
+                $this->fireSuccessEvent($response['trxID'], $response);
                 return $this->formatResponse(true, 'Payment execution successful', $response['trxID'], null, $response, $amount, $currency);
             }
 
-            return $this->formatResponse(false, 'Verification failed: ' . ($response['statusMessage'] ?? 'Unknown error'), null, null, $response);
+            $failMsg = 'Verification failed: ' . ($response['statusMessage'] ?? ($response['transactionStatus'] ?? 'Unknown error'));
+            $failedTxId = $response['trxID'] ?? $paymentId;
+            $this->fireFailedEvent($failedTxId, $response, $failMsg);
+            return $this->formatResponse(false, $failMsg, $failedTxId, null, $response);
         } catch (\Throwable $e) {
             $this->logError('bKash Tokenize verify() Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['paymentID'] ?? ($data['payment_id'] ?? null), [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }

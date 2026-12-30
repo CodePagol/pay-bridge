@@ -157,6 +157,7 @@ class PaymentGatewaySetting extends Model
                     'success_url'    => ['label' => 'Success URL', 'type' => 'text', 'default' => '/payment/sslcommerz/success', 'placeholder' => '/payment/sslcommerz/success'],
                     'fail_url'       => ['label' => 'Fail URL', 'type' => 'text', 'default' => '/payment/sslcommerz/fail', 'placeholder' => '/payment/sslcommerz/fail'],
                     'cancel_url'     => ['label' => 'Cancel URL', 'type' => 'text', 'default' => '/payment/sslcommerz/cancel', 'placeholder' => '/payment/sslcommerz/cancel'],
+                    'ipn_url'        => ['label' => 'IPN / Webhook URL', 'type' => 'text', 'default' => '/payment/sslcommerz/ipn', 'placeholder' => '/payment/sslcommerz/ipn'],
                 ]
             ],
             'aamarpay' => [
@@ -233,8 +234,9 @@ class PaymentGatewaySetting extends Model
                 'category' => 'International Cards',
                 'description' => 'Global PayPal checkout and digital wallet',
                 'fields' => [
-                    'client_id' => ['label' => 'Client ID', 'type' => 'text', 'placeholder' => 'e.g. AXX4o_w-G789... (PayPal Client ID)'],
-                    'secret'    => ['label' => 'Secret', 'type' => 'password', 'placeholder' => 'Enter PayPal Secret Key'],
+                    'client_id'  => ['label' => 'Client ID', 'type' => 'text', 'placeholder' => 'e.g. AXX4o_w-G789... (PayPal Client ID)'],
+                    'secret'     => ['label' => 'Secret', 'type' => 'password', 'placeholder' => 'Enter PayPal Secret Key'],
+                    'webhook_id' => ['label' => 'Webhook ID', 'type' => 'text', 'placeholder' => 'e.g. 5B821... (PayPal Webhook ID)'],
                 ]
             ],
             'binance_pay' => [
@@ -273,8 +275,8 @@ class PaymentGatewaySetting extends Model
                     'merchant_city' => ['label' => 'Merchant City', 'type' => 'text', 'default' => 'Dhaka', 'placeholder' => 'e.g. Dhaka'],
                     'mcc'           => ['label' => 'Merchant Category Code (MCC)', 'type' => 'text', 'default' => '5411', 'placeholder' => 'e.g. 5411'],
                     'api_url'       => ['label' => 'Acquirer Gateway API URL (Optional)', 'type' => 'text', 'placeholder' => 'e.g. https://bank.example.com/qr/create'],
-                    'verify_url'    => ['label' => 'Acquirer Verify API URL (Optional)', 'type' => 'text', 'placeholder' => 'e.g. https://bank.example.com/qr/verify'],
-                    'secret_key'    => ['label' => 'Webhook Secret / IPN Key (Optional)', 'type' => 'password', 'placeholder' => 'Enter Webhook / IPN Secret Key'],
+                    'verify_url'    => ['label' => 'Acquirer Verify API URL', 'type' => 'text', 'placeholder' => 'e.g. https://bank.example.com/qr/verify'],
+                    'secret_key'    => ['label' => 'Webhook Secret / IPN Key', 'type' => 'password', 'placeholder' => 'Enter Webhook / IPN Secret Key'],
                 ]
             ],
         ];

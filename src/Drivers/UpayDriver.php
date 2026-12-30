@@ -27,7 +27,7 @@ class UpayDriver extends AbstractGatewayDriver
             ]
         ]);
 
-        $data = json_decode($response->getBody()->getContents(), true);
+        $data = $this->decodeJson($response->getBody()->getContents());
 
         if (isset($data['data']['token'])) {
             return $data['data']['token'];
@@ -67,7 +67,7 @@ class UpayDriver extends AbstractGatewayDriver
                 'json' => $payload
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
             if (isset($responseData['data']['gateway_url'])) {
                 return $this->formatResponse(true, 'Payment initiated', $orderId, $responseData['data']['gateway_url'], $responseData, (float)$data['amount'], $data['currency'] ?? 'BDT');
@@ -84,7 +84,7 @@ class UpayDriver extends AbstractGatewayDriver
     public function verify(array $data): array
     {
         try {
-            $orderId = $data['txn_id'] ?? ($data['invoice_id'] ?? null);
+            $orderId = $data['txn_id'] ?? ($data['invoice_id'] ?? ($data['transaction_id'] ?? null));
 
             if (!$orderId) {
                 return $this->formatResponse(false, 'Missing transaction ID for Upay verification');
@@ -92,25 +92,28 @@ class UpayDriver extends AbstractGatewayDriver
 
             $token = $this->authenticate();
 
-            $response = $this->client->get($this->getBaseUrl() . '/payment/single-payment-status/' . $orderId, [
+            $response = $this->client->get($this->getBaseUrl() . '/payment/single-payment-status/' . rawurlencode((string) $orderId), [
                 'headers' => [
                     'Authorization' => 'Bearer ' . $token,
                     'Accept' => 'application/json',
                 ]
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
-            if (isset($responseData['data']['status']) && strtolower($responseData['data']['status']) === 'successful') {
-                $amount = isset($responseData['data']['amount']) ? (float)$responseData['data']['amount'] : null;
+            if (isset($responseData['data']['status']) && strtolower((string) $responseData['data']['status']) === 'successful') {
+                $amount = (float) ($responseData['data']['amount'] ?? 0);
                 $currency = $responseData['data']['currency'] ?? 'BDT';
+                $this->fireSuccessEvent($orderId, $responseData);
                 return $this->formatResponse(true, 'Payment verified successfully', $orderId, null, $responseData, $amount, $currency);
             }
 
+            $this->fireFailedEvent($orderId, $responseData, 'Payment verification failed');
             return $this->formatResponse(false, 'Payment verification failed', $orderId, null, $responseData);
 
         } catch (\Throwable $e) {
             $this->logError('Upay Verify Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['txn_id'] ?? ($data['invoice_id'] ?? ($data['transaction_id'] ?? null)), [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }
@@ -123,13 +126,7 @@ class UpayDriver extends AbstractGatewayDriver
 
     public function webhook(array $payload): array
     {
-        // Upay typically redirects or posts 'status' back
-        $orderId = $payload['txn_id'] ?? ($payload['invoice_id'] ?? null);
-
-        if (isset($payload['status']) && strtolower($payload['status']) === 'successful') {
-            return $this->formatResponse(true, 'Webhook processed successfully', $orderId, null, $payload);
-        }
-
-        return $this->formatResponse(false, 'Webhook ignored or failed', $orderId, null, $payload);
+        // Verify server-to-server via Upay API instead of trusting raw webhook payload
+        return $this->verify($payload);
     }
 }

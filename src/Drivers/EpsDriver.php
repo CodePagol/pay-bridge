@@ -139,7 +139,7 @@ class EpsDriver extends AbstractGatewayDriver
                 ],
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
             if (isset($responseData['token']) && !empty($responseData['token'])) {
                 return $responseData['token'];
@@ -222,7 +222,7 @@ class EpsDriver extends AbstractGatewayDriver
                 'customerAddress2'      => $data['customer_address2'] ?? '',
                 'customerCity'          => $data['customer_city'] ?? 'Dhaka',
                 'customerState'         => $data['customer_state'] ?? 'Dhaka',
-                'customerPostcode'      => $data['customer_postcode'] ?? '1000',
+                'customerPostcode'      => $data['customer_postcode'] ?? ($data['customer_post_code'] ?? '1000'),
                 'customerCountry'       => $data['customer_country'] ?? 'Bangladesh',
                 'shipmentName'          => $data['shipment_name'] ?? ($data['customer_name'] ?? 'Customer'),
                 'shipmentAddress'       => $data['shipment_address'] ?? ($data['customer_address'] ?? 'Dhaka, Bangladesh'),
@@ -259,7 +259,7 @@ class EpsDriver extends AbstractGatewayDriver
                 'json' => $payload,
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
 
             $redirectUrl = $responseData['RedirectURL'] 
                 ?? $responseData['redirectUrl'] 
@@ -326,53 +326,47 @@ class EpsDriver extends AbstractGatewayDriver
                 ],
             ]);
 
-            $apiData = json_decode($response->getBody()->getContents(), true);
+            $apiData = $this->decodeJson($response->getBody()->getContents());
 
-            $rawStatus = $apiData['transactionStatus'] 
-                ?? $apiData['status'] 
-                ?? $apiData['data']['transactionStatus'] 
-                ?? $apiData['data']['status'] 
-                ?? $data['Status'] 
-                ?? $data['status'] 
+            // Only trust authoritative server response from EPS API — never fall back to client parameters
+            $rawStatus = $apiData['transactionStatus']
+                ?? $apiData['status']
+                ?? $apiData['data']['transactionStatus']
+                ?? $apiData['data']['status']
                 ?? '';
 
-            $status = strtoupper((string)$rawStatus);
+            $status = strtoupper((string) $rawStatus);
 
             $amount = null;
             if (isset($apiData['totalAmount'])) {
-                $amount = (float)$apiData['totalAmount'];
+                $amount = (float) $apiData['totalAmount'];
             } elseif (isset($apiData['data']['totalAmount'])) {
-                $amount = (float)$apiData['data']['totalAmount'];
-            } elseif (isset($data['amount'])) {
-                $amount = (float)$data['amount'];
+                $amount = (float) $apiData['data']['totalAmount'];
             }
 
-            if (in_array($status, ['SUCCESS', 'SUCCESSFUL', 'COMPLETED', 'PAID'])) {
+            if (in_array($status, ['SUCCESS', 'SUCCESSFUL', 'COMPLETED', 'PAID'], true)) {
+                $this->fireSuccessEvent($transactionId, $apiData);
                 return $this->formatResponse(
                     true,
                     'Payment verified successfully with EPS',
                     $transactionId,
                     null,
-                    $apiData ?? $data,
+                    $apiData,
                     $amount,
                     'BDT'
                 );
             }
 
             $failMsg = !empty($status) ? "EPS payment status: {$status}" : 'EPS payment verification failed';
+            $this->fireFailedEvent($transactionId, $apiData, $failMsg);
 
-            return $this->formatResponse(false, $failMsg, $transactionId, null, $apiData ?? $data);
+            return $this->formatResponse(false, $failMsg, $transactionId, null, $apiData);
 
         } catch (\Throwable $e) {
             $this->logError('EPS verify() Error: ' . $e->getMessage());
 
-            // Check if callback had a fallback status in query params
-            $callbackStatus = strtoupper((string)($data['Status'] ?? $data['status'] ?? ''));
             $transactionId = $data['MerchantTransactionId'] ?? $data['merchantTransactionId'] ?? $data['transaction_id'] ?? null;
-
-            if ($callbackStatus === 'SUCCESS' && $transactionId) {
-                $this->logWarning("EPS verify() API call threw exception, but callback status indicated SUCCESS for TXN: {$transactionId}. Exception: " . $e->getMessage());
-            }
+            $this->fireFailedEvent($transactionId, [], 'EPS Verification Error: ' . $e->getMessage());
 
             return $this->formatResponse(false, 'EPS Verification Error: ' . $e->getMessage(), $transactionId);
         }

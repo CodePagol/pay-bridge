@@ -42,7 +42,9 @@ class NagadDriver extends AbstractGatewayDriver
     {
         $privateKey = $this->getPrivateKey();
         $signature = '';
-        @openssl_sign($data, $signature, $privateKey, OPENSSL_ALGO_SHA256);
+        if (!@openssl_sign($data, $signature, $privateKey, OPENSSL_ALGO_SHA256)) {
+            throw new \PayBridge\Payment\Exceptions\PaymentException('Nagad RSA signing failed: check private_key configuration.');
+        }
         return base64_encode($signature);
     }
 
@@ -63,7 +65,9 @@ class NagadDriver extends AbstractGatewayDriver
     {
         $publicKey = $this->getPublicKey();
         $encrypted = '';
-        @openssl_public_encrypt($data, $encrypted, $publicKey);
+        if (!@openssl_public_encrypt($data, $encrypted, $publicKey)) {
+            throw new \PayBridge\Payment\Exceptions\PaymentException('Nagad RSA encryption failed: check public_key configuration.');
+        }
         return base64_encode($encrypted);
     }
 
@@ -74,7 +78,9 @@ class NagadDriver extends AbstractGatewayDriver
     {
         $privateKey = $this->getPrivateKey();
         $decrypted = '';
-        @openssl_private_decrypt(base64_decode($data), $decrypted, $privateKey);
+        if (!@openssl_private_decrypt(base64_decode($data), $decrypted, $privateKey)) {
+            throw new \PayBridge\Payment\Exceptions\PaymentException('Nagad RSA decryption failed: check private_key configuration.');
+        }
         return $decrypted ?? '';
     }
 
@@ -82,7 +88,8 @@ class NagadDriver extends AbstractGatewayDriver
     {
         try {
             $orderId = $data['transaction_id'] ?? uniqid('nagad_');
-            $dateTime = date('YmdHis');
+            // Nagad requires Bangladesh Standard Time (Asia/Dhaka)
+            $dateTime = (new \DateTimeImmutable('now', new \DateTimeZone('Asia/Dhaka')))->format('YmdHis');
 
             // Phase 1: Initialize Payment
             $merchantId = $this->config['merchant_id'] ?? '';
@@ -112,14 +119,14 @@ class NagadDriver extends AbstractGatewayDriver
                 'json' => $initPayload
             ]);
 
-            $initResponseData = json_decode($initResponse->getBody()->getContents(), true);
+            $initResponseData = $this->decodeJson($initResponse->getBody()->getContents());
 
             if (!isset($initResponseData['sensitiveData'])) {
                 return $this->formatResponse(false, 'Nagad initialization failed', $orderId, null, $initResponseData);
             }
 
             // Phase 2: Complete Initialization
-            $decryptedSensitiveData = json_decode($this->decryptDataWithPrivateKey($initResponseData['sensitiveData']), true);
+            $decryptedSensitiveData = $this->decodeJson($this->decryptDataWithPrivateKey($initResponseData['sensitiveData']));
 
             if (!isset($decryptedSensitiveData['paymentReferenceId'])) {
                 return $this->formatResponse(false, 'Failed to extract Payment Reference ID', $orderId, null, $initResponseData);
@@ -159,7 +166,7 @@ class NagadDriver extends AbstractGatewayDriver
                 'json' => $completePayload
             ]);
 
-            $completeResponseData = json_decode($completeResponse->getBody()->getContents(), true);
+            $completeResponseData = $this->decodeJson($completeResponse->getBody()->getContents());
 
             if (isset($completeResponseData['status']) && $completeResponseData['status'] === 'Success' && isset($completeResponseData['callBackUrl'])) {
                 return $this->formatResponse(true, 'Payment initiated', $orderId, $completeResponseData['callBackUrl'], $completeResponseData, (float)$data['amount'], 'BDT');
@@ -183,7 +190,7 @@ class NagadDriver extends AbstractGatewayDriver
                 return $this->formatResponse(false, 'Missing payment reference ID for verification');
             }
 
-            $response = $this->client->get($this->getBaseUrl() . '/verify/payment/' . $paymentRefId, [
+            $response = $this->client->get($this->getBaseUrl() . '/verify/payment/' . rawurlencode((string) $paymentRefId), [
                 'headers' => [
                     'X-KM-IP-V4' => $this->getClientIp(),
                     'X-KM-Api-Version' => 'v-0.2.0',
@@ -191,18 +198,26 @@ class NagadDriver extends AbstractGatewayDriver
                 ]
             ]);
 
-            $responseData = json_decode($response->getBody()->getContents(), true);
+            $responseData = $this->decodeJson($response->getBody()->getContents());
             $orderId = $responseData['orderId'] ?? null;
 
-            if (isset($responseData['status']) && strtolower($responseData['status']) === 'success') {
-                $amount = isset($responseData['amount']) ? (float)$responseData['amount'] : null;
+            if (
+                isset($responseData['status'])
+                && strtolower((string) $responseData['status']) === 'success'
+                && isset($responseData['statusCode'])
+                && (string) $responseData['statusCode'] === '000'
+            ) {
+                $amount = (float) ($responseData['amount'] ?? 0);
+                $this->fireSuccessEvent($orderId ?? $paymentRefId, $responseData);
                 return $this->formatResponse(true, 'Payment verified successfully', $orderId, null, $responseData, $amount, 'BDT');
             }
 
+            $this->fireFailedEvent($orderId ?? $paymentRefId, $responseData, 'Payment verification failed');
             return $this->formatResponse(false, 'Payment verification failed', $orderId, null, $responseData);
 
         } catch (\Throwable $e) {
             $this->logError('Nagad Verify Error: ' . $e->getMessage());
+            $this->fireFailedEvent($data['orderId'] ?? ($data['payment_ref_id'] ?? ($data['paymentReferenceId'] ?? ($data['transaction_id'] ?? null))), [], $e->getMessage());
             return $this->formatResponse(false, $e->getMessage());
         }
     }
@@ -214,12 +229,7 @@ class NagadDriver extends AbstractGatewayDriver
 
     public function webhook(array $payload): array
     {
-        // Nagad typically communicates status changes via callbacks/IPN if configured in merchant portal
-        $orderId = $payload['orderId'] ?? null;
-        if (isset($payload['status']) && $payload['status'] === 'Success') {
-            return $this->formatResponse(true, 'Webhook processed successfully', $orderId, null, $payload);
-        }
-
-        return $this->formatResponse(false, 'Webhook event ignored or failed', $orderId, null, $payload);
+        // Verify server-to-server via Nagad API instead of trusting raw webhook payload
+        return $this->verify($payload);
     }
 }

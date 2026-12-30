@@ -42,6 +42,11 @@ class SSLCommerzDriver extends AbstractGatewayDriver
                 'product_profile' => 'general',
             ];
 
+            $ipnUrl = $data['ipn_url'] ?? ($this->config['ipn_url'] ?? null);
+            if (!empty($ipnUrl)) {
+                $postData['ipn_url'] = $this->resolveUrl($ipnUrl);
+            }
+
             // If specified, SSLCommerz will pre-filter/open specific payment channels (e.g., 'bkash', 'visacard', 'mobilebank')
             if (!empty($data['multi_card_name'])) {
                 $postData['multi_card_name'] = $data['multi_card_name'];
@@ -49,12 +54,12 @@ class SSLCommerzDriver extends AbstractGatewayDriver
 
             $response = $this->postRequest($this->getBaseUrl() . '/gwprocess/v4/api.php', $postData);
 
-            if (isset($response['status']) && $response['status'] === 'SUCCESS') {
+            if (isset($response['status']) && $response['status'] === 'SUCCESS' && !empty($response['GatewayPageURL'])) {
                 return $this->formatResponse(
                     true,
                     'Payment initiated successfully',
                     $tranId,
-                    $response['GatewayPageURL'] ?? null,
+                    $response['GatewayPageURL'],
                     $response
                 );
             }
@@ -67,8 +72,9 @@ class SSLCommerzDriver extends AbstractGatewayDriver
                 $response
             );
         } catch (\Throwable $e) {
-            $this->logError('SSLCommerz pay() Error: ' . $e->getMessage());
-            return $this->formatResponse(false, $e->getMessage(), $data['transaction_id'] ?? null);
+            $sanitized = $this->sanitizeLog($e->getMessage());
+            $this->logError('SSLCommerz pay() Error: ' . $sanitized);
+            return $this->formatResponse(false, $sanitized, $data['transaction_id'] ?? null);
         }
     }
 
@@ -87,16 +93,21 @@ class SSLCommerzDriver extends AbstractGatewayDriver
                 'format' => 'json'
             ]);
 
-            $response = $this->postRequest($url, []);
+            // SSLCommerz validationserverAPI.php is a GET endpoint
+            $httpResponse = $this->client->get($url);
+            $response = $this->decodeJson($httpResponse->getBody()->getContents());
 
             if (isset($response['status']) && ($response['status'] === 'VALID' || $response['status'] === 'VALIDATED')) {
-                $verifiedAmount = isset($response['amount']) ? (float)$response['amount'] : null;
+                $verifiedTranId = $response['tran_id'] ?? ($data['tran_id'] ?? null);
+                $verifiedAmount = isset($response['amount']) ? (float) $response['amount'] : null;
                 $verifiedCurrency = $response['currency'] ?? 'BDT';
+
+                $this->fireSuccessEvent($verifiedTranId, $response);
 
                 return $this->formatResponse(
                     true,
                     'Payment verified successfully',
-                    $response['tran_id'] ?? ($data['tran_id'] ?? null),
+                    $verifiedTranId,
                     null,
                     $response,
                     $verifiedAmount,
@@ -104,10 +115,14 @@ class SSLCommerzDriver extends AbstractGatewayDriver
                 );
             }
 
-            return $this->formatResponse(false, 'Verification failed', $data['tran_id'] ?? null, null, $response);
+            $failedTranId = $response['tran_id'] ?? ($data['tran_id'] ?? null);
+            $this->fireFailedEvent($failedTranId, $response, 'Verification failed');
+            return $this->formatResponse(false, 'Verification failed', $failedTranId, null, $response);
         } catch (\Throwable $e) {
-            $this->logError('SSLCommerz verify() Error: ' . $e->getMessage());
-            return $this->formatResponse(false, $e->getMessage(), $data['tran_id'] ?? null);
+            $sanitizedMessage = $this->sanitizeLog($e->getMessage());
+            $this->logError('SSLCommerz verify() Error: ' . $sanitizedMessage);
+            $this->fireFailedEvent($data['tran_id'] ?? null, [], $sanitizedMessage);
+            return $this->formatResponse(false, $sanitizedMessage, $data['tran_id'] ?? null);
         }
     }
 
@@ -122,11 +137,11 @@ class SSLCommerzDriver extends AbstractGatewayDriver
     {
         // Hash validation according to SSLCommerz IPN documentation
         if (isset($payload['verify_sign']) && isset($payload['verify_key'])) {
-            $pre_define_key = explode(',', $payload['verify_key']);
+            $pre_define_key = array_map('trim', explode(',', (string) $payload['verify_key']));
             $new_data = [];
             foreach ($pre_define_key as $value) {
-                if (isset($payload[$value])) {
-                    $new_data[$value] = ($payload[$value]);
+                if ($value !== '' && isset($payload[$value])) {
+                    $new_data[$value] = $payload[$value];
                 }
             }
             $new_data['store_passwd'] = md5($this->config['store_password'] ?? '');
@@ -138,11 +153,31 @@ class SSLCommerzDriver extends AbstractGatewayDriver
             $hash_string = rtrim($hash_string, '&');
 
             // Prevent timing attacks & type-juggling by using constant-time comparison
-            if (hash_equals(md5($hash_string), (string)$payload['verify_sign'])) {
-                $amount = isset($payload['amount']) ? (float)$payload['amount'] : null;
+            if (hash_equals(md5($hash_string), (string) $payload['verify_sign'])) {
+                $status = strtoupper((string) ($payload['status'] ?? ''));
+                $tranId = $payload['tran_id'] ?? null;
+
+                if (!in_array($status, ['VALID', 'VALIDATED'], true)) {
+                    $failMessage = "SSLCommerz webhook status is not valid: {$status}";
+                    $this->fireFailedEvent($tranId, $payload, $failMessage);
+                    return $this->formatResponse(false, $failMessage, $tranId, null, $payload);
+                }
+
+                // Prefer server-to-server validation whenever val_id is present
+                if (!empty($payload['val_id'])) {
+                    return $this->verify($payload);
+                }
+
+                // If val_id is omitted, require status to be covered by the signed verify_key
+                if (!in_array('status', $pre_define_key, true)) {
+                    return $this->formatResponse(false, 'Webhook status is not signed and val_id is missing', $tranId, null, $payload);
+                }
+
+                $amount = isset($payload['amount']) ? (float) $payload['amount'] : null;
                 $currency = $payload['currency'] ?? 'BDT';
 
-                return $this->formatResponse(true, 'Webhook verified', $payload['tran_id'], null, $payload, $amount, $currency);
+                $this->fireSuccessEvent($tranId, $payload);
+                return $this->formatResponse(true, 'Webhook verified', $tranId, null, $payload, $amount, $currency);
             }
         }
 

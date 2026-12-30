@@ -47,6 +47,7 @@ return [
         'paypal' => [
             'client_id'    => env('PAYPAL_CLIENT_ID', ''),
             'secret'       => env('PAYPAL_SECRET', ''),
+            'webhook_id'   => env('PAYPAL_WEBHOOK_ID', ''),
             'sandbox'      => env('PAYPAL_SANDBOX', true),
             'success_url'  => env('PAYPAL_SUCCESS_URL', '/payment/paypal/success'),
             'cancel_url'   => env('PAYPAL_CANCEL_URL', '/payment/paypal/cancel'),

@@ -31,7 +31,21 @@ abstract class AbstractGatewayDriver implements PaymentGatewayInterface
      */
     protected function isSandbox(): bool
     {
-        return isset($this->config['sandbox']) && $this->config['sandbox'] === true;
+        return filter_var($this->config['sandbox'] ?? false, FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /**
+     * Safely decode a JSON response body into an array.
+     * Prevents TypeError when a gateway returns non-JSON (e.g. HTML error page or plain string).
+     */
+    protected function decodeJson(string $body): array
+    {
+        $decoded = json_decode($body, true);
+        if (is_array($decoded)) {
+            return $decoded;
+        }
+
+        return $body !== '' ? ['raw' => $body] : [];
     }
 
     /**
@@ -55,22 +69,6 @@ abstract class AbstractGatewayDriver implements PaymentGatewayInterface
         ?float $amount = null,
         ?string $currency = null
     ): array {
-        // Fire events centrally — ensures every driver always dispatches exactly once,
-        // even custom drivers written by library users.
-        // All direct fireSuccessEvent()/fireFailedEvent() calls in drivers have been removed
-        // to prevent double-firing.
-        if (function_exists('event')) {
-            try {
-                if ($success && $transactionId) {
-                    event(new PaymentSuccess($transactionId, $rawResponse));
-                } elseif (!$success && $transactionId) {
-                    event(new PaymentFailed($transactionId, $message, $rawResponse));
-                }
-            } catch (\Throwable $e) {
-                // Gracefully ignore event dispatch failure
-            }
-        }
-
         return [
             'success'        => $success,
             'message'        => $message,
@@ -87,7 +85,7 @@ abstract class AbstractGatewayDriver implements PaymentGatewayInterface
      */
     protected function sanitizeLog(string $message): string
     {
-        return preg_replace('/(password|secret|key|token|auth)=([^& \s]+)/i', '$1=***REDACTED***', $message) ?? $message;
+        return preg_replace('/(password|passwd|secret|key|token|auth)=([^& \s]+)/i', '$1=***REDACTED***', $message) ?? $message;
     }
 
     /**
@@ -139,11 +137,11 @@ abstract class AbstractGatewayDriver implements PaymentGatewayInterface
      /**
       * Fire PaymentFailed event if event dispatcher is available.
       */
-     protected function fireFailedEvent(?string $transactionId, array $payload = []): void
+     protected function fireFailedEvent(?string $transactionId, array $payload = [], string $error = 'Payment failed'): void
      {
          if ($transactionId && function_exists('event')) {
              try {
-                 event(new PaymentFailed($transactionId, 'Payment failed', $payload));
+                 event(new PaymentFailed($transactionId, $error, $payload));
              } catch (\Throwable $e) {
                  // Gracefully ignore if events are not supported in current environment
              }
@@ -168,7 +166,10 @@ abstract class AbstractGatewayDriver implements PaymentGatewayInterface
 
          // Cloudflare real IP (trusted proxy header)
          if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
-             return $_SERVER['HTTP_CF_CONNECTING_IP'];
+             $cfIp = trim((string) $_SERVER['HTTP_CF_CONNECTING_IP']);
+             if (filter_var($cfIp, FILTER_VALIDATE_IP)) {
+                 return $cfIp;
+             }
          }
 
          // X-Forwarded-For may contain multiple IPs (client, proxy1, proxy2...)
@@ -192,7 +193,10 @@ abstract class AbstractGatewayDriver implements PaymentGatewayInterface
              try {
                  $val = request()->header($name);
                  if ($val !== null) {
-                     return $val;
+                     if (is_array($val)) {
+                         return isset($val[0]) ? (string) $val[0] : null;
+                     }
+                     return (string) $val;
                  }
              } catch (\Throwable $e) {
                  // Fallback
@@ -200,7 +204,23 @@ abstract class AbstractGatewayDriver implements PaymentGatewayInterface
          }
 
          $serverKey = 'HTTP_' . strtoupper(str_replace('-', '_', $name));
-         return $_SERVER[$serverKey] ?? null;
+         if (isset($_SERVER[$serverKey])) {
+             return (string) $_SERVER[$serverKey];
+         }
+
+         if (function_exists('getallheaders')) {
+             $headers = getallheaders();
+             if (is_array($headers)) {
+                 $lowerTarget = strtolower($name);
+                 foreach ($headers as $key => $value) {
+                     if (strtolower((string) $key) === $lowerTarget) {
+                         return is_array($value) ? (isset($value[0]) ? (string) $value[0] : null) : (string) $value;
+                     }
+                 }
+             }
+         }
+
+         return null;
      }
 
      /**
@@ -233,7 +253,7 @@ abstract class AbstractGatewayDriver implements PaymentGatewayInterface
                 'form_params' => $params
             ]);
 
-            return json_decode($response->getBody()->getContents(), true) ?? [];
+            return $this->decodeJson($response->getBody()->getContents());
         } catch (GuzzleException $e) {
             $this->logError("Gateway Request Error: " . $this->sanitizeLog($e->getMessage()));
             throw new PaymentException("Communication with payment gateway failed: " . $this->sanitizeLog($e->getMessage()));
@@ -251,7 +271,7 @@ abstract class AbstractGatewayDriver implements PaymentGatewayInterface
                 'json' => $json
             ]);
 
-            return json_decode($response->getBody()->getContents(), true) ?? [];
+            return $this->decodeJson($response->getBody()->getContents());
         } catch (GuzzleException $e) {
             $this->logError("Gateway JSON Request Error: " . $this->sanitizeLog($e->getMessage()));
             throw new PaymentException("Communication with payment gateway failed: " . $this->sanitizeLog($e->getMessage()));
